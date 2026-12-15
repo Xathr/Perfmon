@@ -131,6 +131,6 @@ allowed_permissions = ["sys.info", "fs.read.data", "fs.write.data", "http.outbou
 
 Pumpkin gives plugins the machine's memory, not the server's own heap. On Linux, `ps -o rss= -C pumpkin` shows the server's own memory.
 
-Built for Pumpkin 0.2.2 (Minecraft 26.3, plugin API v0.1).
+Built for Pumpkin 0.3.0 (Minecraft 26.4).
 
 Open source under GPL-3.0. Issues and ideas are welcome on GitHub.

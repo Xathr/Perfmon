@@ -27,9 +27,8 @@ mod plugin {
     use crate::update::{self, Status};
     use pumpkin_plugin_api::command::{Command, CommandError, CommandNode, CommandSender, ConsumedArgs};
     use pumpkin_plugin_api::commands::CommandHandler;
-    use pumpkin_plugin_api::events::{EventHandler, EventPriority, PlayerJoinEvent, ServerTickEndEvent};
+    use pumpkin_plugin_api::events::{EventHandler, EventPriority, EventRef, PlayerJoinEvent, ServerTickEndEvent};
     use pumpkin_plugin_api::permission::{Permission, PermissionDefault, PermissionLevel};
-    use pumpkin_plugin_api::scheduler::SchedulerExt;
     use pumpkin_plugin_api::text::TextComponent;
     use pumpkin_plugin_api::{Context, Plugin, PluginMetadata, Server, permissions, register_plugin};
     use std::collections::BTreeMap;
@@ -135,8 +134,8 @@ mod plugin {
     }
 
     /// Asks one plugin for its report.
-    fn ask(name: &str) -> Answer {
-        match pumpkin_plugin_api::ipc::send_ipc_message(name, &plugins::request()) {
+    async fn ask(name: &str) -> Answer {
+        match pumpkin_plugin_api::ipc::send_ipc_message(name.to_string(), plugins::request()).await {
             Err(()) => Answer::NotLoaded,
             Ok(Err(_)) => Answer::Silent,
             Ok(Ok(bytes)) => plugins::parse_report(&bytes).map_or(Answer::Silent, Answer::Report),
@@ -165,14 +164,14 @@ mod plugin {
 
     /// Runs every `plugin_poll_secs`: collects every watched plugin's report and the machine's
     /// memory, and logs what is new.
-    fn poll_plugins(server: &Server) {
+    async fn poll_plugins(server: &Server) {
         let t = now();
         let limits = limits();
         let colours = cfg().console_colors;
         let paint = |code: &str, text: &str| if colours { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() };
         for name in with_plugins(|r| r.names()) {
             // asked outside the lock: the plugin may answer by talking to perfmon
-            let answer = ask(&name);
+            let answer = ask(&name).await;
             let (spike, findings) = with_plugins(|r| {
                 let Some(plugin) = r.get_mut(&name) else { return (None, Vec::new()) };
                 let spike = plugin.record(t, answer, &limits);
@@ -297,7 +296,8 @@ mod plugin {
 
     struct TickTimer;
     impl EventHandler<ServerTickEndEvent> for TickTimer {
-        fn handle(&self, _server: Server, e: <ServerTickEndEvent as pumpkin_plugin_api::FromIntoEvent>::Data) -> <ServerTickEndEvent as pumpkin_plugin_api::FromIntoEvent>::Data {
+        async fn handle(&self, _server: Server, event: EventRef<'_, ServerTickEndEvent>) {
+            let Ok(e) = event.get() else { return };
             let us = (e.duration_nanos.max(0) as u64) / 1000;
             let t = now();
             if let Some(spike) = with_stats(|s| s.record(e.tick, us, t)) {
@@ -317,13 +317,12 @@ mod plugin {
                     }
                 }
             }
-            e
         }
     }
 
     /// Asks the Pumpkin Market for the latest version and compares it with the running one.
-    fn check_update() -> Status {
-        match http::get(&update::check_url(VERSION), 64 * 1024).and_then(|body| update::parse_check(&body)) {
+    async fn check_update() -> Status {
+        match http::get(&update::check_url(VERSION), 64 * 1024).await.and_then(|body| update::parse_check(&body)) {
             Ok(latest) if update::is_newer(&latest, VERSION) => Status::Available { latest, downloaded: None },
             Ok(latest) => Status::Current { latest },
             Err(e) => Status::Failed(e),
@@ -332,24 +331,25 @@ mod plugin {
 
     /// Saves the Market's signed Perfmon.wasm in the data folder, after checking its signature
     /// against the Market's key. A plugin cannot write to plugins/, so the admin copies it over.
-    fn download_update(latest: &str) -> Result<(), String> {
-        let key = update::parse_public_key(&http::get(update::PUBLIC_KEY_URL, 4096)?)?;
-        let dir = format!("{}/update", FOLDER.lock().unwrap());
+    async fn download_update(latest: &str) -> Result<(), String> {
+        let key = update::parse_public_key(&http::get(update::PUBLIC_KEY_URL, 4096).await?)?;
+        let dir = format!("{}/update", FOLDER.lock().unwrap().clone());
         let path = format!("{dir}/{}", update::ASSET);
         if std::fs::read(&path).is_ok_and(|have| update::verify_download(&have, &key, latest).is_ok()) {
             return Ok(()); // already downloaded
         }
-        let data = http::get(update::DOWNLOAD_URL, 32 * 1024 * 1024)?;
+        let data = http::get(update::DOWNLOAD_URL, 32 * 1024 * 1024).await?;
         update::verify_download(&data, &key, latest).map_err(|e| format!("{e}; nothing was saved"))?;
         std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, data)).map_err(|e| format!("{UPDATE_FILE}: {e}"))
     }
 
     /// Downloads the available update, if there is one, and records where it went.
-    fn download_available() -> Result<(), String> {
-        let Status::Available { latest, .. } = UPDATE.lock().unwrap().clone() else {
+    async fn download_available() -> Result<(), String> {
+        let current = UPDATE.lock().unwrap().clone();
+        let Status::Available { latest, .. } = current else {
             return Err("there is no newer version to download".into());
         };
-        download_update(&latest)?;
+        download_update(&latest).await?;
         *UPDATE.lock().unwrap() = Status::Available { latest, downloaded: Some(UPDATE_FILE.into()) };
         Ok(())
     }
@@ -383,19 +383,21 @@ mod plugin {
         }
     }
 
-    fn may_use_perf(player: &pumpkin_plugin_api::Player) -> bool {
-        player.has_permission("perfmon:perf") || matches!(player.get_permission_level(), PermissionLevel::Two | PermissionLevel::Three | PermissionLevel::Four)
+    async fn may_use_perf(player: &pumpkin_plugin_api::Player) -> bool {
+        player.has_permission("perfmon:perf".to_string()).await || matches!(player.get_permission_level(), PermissionLevel::Two | PermissionLevel::Three | PermissionLevel::Four)
     }
 
     /// Tells operators about a newer version shortly after they join.
     struct UpdateNotice;
     impl EventHandler<PlayerJoinEvent> for UpdateNotice {
-        fn handle(&self, _server: Server, e: <PlayerJoinEvent as pumpkin_plugin_api::FromIntoEvent>::Data) -> <PlayerJoinEvent as pumpkin_plugin_api::FromIntoEvent>::Data {
+        async fn handle(&self, _server: Server, event: EventRef<'_, PlayerJoinEvent>) {
+            let Ok(e) = event.get() else { return };
             let available = matches!(*UPDATE.lock().unwrap(), Status::Available { .. });
-            if available && cfg().update_notify_ops && may_use_perf(&e.player) {
+            if available && cfg().update_notify_ops && may_use_perf(&e.player).await {
                 let id = e.player.get_id();
-                pumpkin_plugin_api::scheduler::schedule_delayed_task(JOIN_NOTICE_DELAY_TICKS, move |server| {
-                    let Status::Available { latest, .. } = UPDATE.lock().unwrap().clone() else { return };
+                pumpkin_plugin_api::scheduler::schedule_delayed_task(JOIN_NOTICE_DELAY_TICKS, move |server| async move {
+                    let current = UPDATE.lock().unwrap().clone();
+                    let Status::Available { latest, .. } = current else { return };
                     let Some(player) = server.get_player_by_uuid(id) else { return };
                     let line = chat::line(&[
                         text("[Perfmon] ", "light_purple"),
@@ -410,7 +412,6 @@ mod plugin {
                     }
                 });
             }
-            e
         }
     }
 
@@ -572,14 +573,15 @@ mod plugin {
     }
 
     /// Checks for a newer version while the server is still starting, so no tick waits for the Market.
-    fn startup_update_check(config: &Config) {
+    async fn startup_update_check(config: &Config) {
         use pumpkin_plugin_api::logging::LogLevel;
-        *UPDATE.lock().unwrap() = check_update();
-        if config.update_download
-            && matches!(*UPDATE.lock().unwrap(), Status::Available { .. })
-            && let Err(e) = download_available()
-        {
-            log(LogLevel::Warn, &format!("could not download the update: {e}"));
+        let found = check_update().await;
+        let available = matches!(found, Status::Available { .. });
+        *UPDATE.lock().unwrap() = found;
+        if config.update_download && available {
+            if let Err(e) = download_available().await {
+                log(LogLevel::Warn, &format!("could not download the update: {e}"));
+            }
         }
         let status = UPDATE.lock().unwrap().clone();
         let level = match status {
@@ -600,7 +602,7 @@ mod plugin {
     enum Action { Summary, Graph, Ping, Entities, Heap, Plugins, Spikes, Report, Reset, Update, UpdateCheck, UpdateDownload, Help }
     struct Perf(Action);
     impl CommandHandler for Perf {
-        fn handle(&self, sender: CommandSender, server: Server, _args: ConsumedArgs) -> Result<i32, CommandError> {
+        async fn handle(&self, sender: CommandSender, server: Server, _args: ConsumedArgs) -> Result<i32, CommandError> {
             match self.0 {
                 Action::Summary => {
                     let (s5, m1, m5, m15) = with_stats(|s| (s.summary(100), s.summary(1200), s.summary(6000), s.summary(18000)));
@@ -663,10 +665,13 @@ mod plugin {
                 }
                 Action::Update | Action::UpdateCheck | Action::UpdateDownload => {
                     if matches!(self.0, Action::UpdateCheck) {
-                        *UPDATE.lock().unwrap() = check_update();
+                        let found = check_update().await;
+                        *UPDATE.lock().unwrap() = found;
                     }
-                    if matches!(self.0, Action::UpdateDownload) && let Err(e) = download_available() {
-                        say(&sender, &format!("§cDownload failed: {e}"));
+                    if matches!(self.0, Action::UpdateDownload) {
+                        if let Err(e) = download_available().await {
+                            say(&sender, &format!("§cDownload failed: {e}"));
+                        }
                     }
                     let status = UPDATE.lock().unwrap().clone();
                     for mut line in update_lines(&status) {
@@ -765,20 +770,20 @@ mod plugin {
         }
 
         /// A plugin introducing itself: it is watched from now on.
-        fn handle_ipc_message(&self, _sender: String, message: Vec<u8>) -> Result<Vec<u8>, String> {
+        async fn handle_ipc_message(&self, _sender: String, message: Vec<u8>) -> Result<Vec<u8>, String> {
             let name = plugins::parse_hello(&message).ok_or("perfmon only takes {\"perfmon\":1,\"hello\":\"<plugin name>\"}")?;
             with_plugins(|r| r.add(&name));
             Ok(plugins::welcome())
         }
 
-        fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+        async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
             let folder = context.get_data_folder();
             let config = Config::load_or_create(&format!("{folder}/config.toml")).map_err(|e| format!("perfmon: {e}"))?;
             *FOLDER.lock().unwrap() = folder;
             *STATS.lock().unwrap() = Some(Stats::new(config.spike_threshold_ms * 1000));
             *CONFIG.lock().unwrap() = Some(config.clone());
 
-            context.register_event_handler::<ServerTickEndEvent, _>(TickTimer, EventPriority::Lowest, false)?;
+            context.register_event_handler::<ServerTickEndEvent, _>(TickTimer, EventPriority::Lowest, false);
 
             let _ = context.register_permission(&Permission {
                 node: "perfmon:perf".into(),
@@ -787,7 +792,7 @@ mod plugin {
                 children: vec![],
             });
             let mut cmd = Command::new(&["perf".to_string(), "tps".to_string(), "lag".to_string()], "Server performance and debug info");
-            context.register_event_handler::<PlayerJoinEvent, _>(UpdateNotice, EventPriority::Lowest, false)?;
+            context.register_event_handler::<PlayerJoinEvent, _>(UpdateNotice, EventPriority::Lowest, false);
             cmd = cmd.then(
                 CommandNode::literal("update")
                     .then(CommandNode::literal("check").execute(Perf(Action::UpdateCheck)))
@@ -797,7 +802,7 @@ mod plugin {
             for (name, action) in [("graph", Action::Graph), ("ping", Action::Ping), ("entities", Action::Entities), ("heap", Action::Heap), ("memory", Action::Heap), ("plugins", Action::Plugins), ("spikes", Action::Spikes), ("report", Action::Report), ("reset", Action::Reset), ("help", Action::Help)] {
                 cmd = cmd.then(CommandNode::literal(name).execute(Perf(action)));
             }
-            context.register_command(cmd.execute(Perf(Action::Summary)), "perf");
+            context.register_command(cmd.execute(Perf(Action::Summary)), "perf".to_string()).await;
 
             {
                 let mut registry = Registry::default();
@@ -810,11 +815,11 @@ mod plugin {
             }
             if config.plugin_poll_secs > 0 {
                 let period = config.plugin_poll_secs * 20;
-                context.schedule_repeating_task(period, period, |server| poll_plugins(&server));
+                pumpkin_plugin_api::scheduler::schedule_repeating_task(period, period, |server| async move { poll_plugins(&server).await });
             }
             if config.csv_interval_secs > 0 {
                 let period = config.csv_interval_secs * 20;
-                context.schedule_repeating_task(period, period, |server| append_csv(&server));
+                pumpkin_plugin_api::scheduler::schedule_repeating_task(period, period, |server| async move { append_csv(&server) });
             }
             let info = crate::banner::Info {
                 version: VERSION,
@@ -828,7 +833,7 @@ mod plugin {
                 log(pumpkin_plugin_api::logging::LogLevel::Info, &line);
             }
             if config.update_check {
-                startup_update_check(&config);
+                startup_update_check(&config).await;
             }
             Ok(())
         }

@@ -16,7 +16,7 @@ memory and player ping, shows which plugins lag, spike or leak (for plugins that
 2. Put it in your server's `plugins/` folder.
 3. Pre-approve its permissions in `pumpkin.toml` (see [Permissions](#permissions)) and restart.
 
-Built against Pumpkin 0.2.2 (commit `eda6944`, plugin API v0.1).
+Built against Pumpkin 0.3.0 (commit `cf5fb33`, Minecraft 26.4).
 
 ## Commands
 
@@ -211,7 +211,7 @@ blocked_permissions = ["http.outbound"]
 ./build.sh        # Linux/macOS, or .\build.ps1 on Windows
 ```
 
-The file is `target/wasm32-wasip2/release/Perfmon.wasm`. Pushing a `v*` tag builds it on GitHub
+The file is `target/wasm32-wasip3/release/Perfmon.wasm`. Pushing a `v*` tag builds it on GitHub
 Actions and attaches it to a release.
 
 ## License
