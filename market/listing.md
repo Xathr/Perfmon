@@ -9,6 +9,7 @@ Copy each field into the Store Listing form at market.pumpkinmc.org.
 | Pricing | Free |
 | Release channel | Beta |
 | Version | 0.5.0 |
+| Requires | Pumpkin 0.3.0 (Minecraft 26.4) |
 | Binary | `Perfmon.wasm` from the latest release of this repository |
 | Icon | `logo.png` (512×512) |
 | Screenshots | `screenshot-perf.png`, `screenshot-graph.png`, `screenshot-plugins.png`, `screenshot-console.png` (1600×900 each) |
