@@ -1,5 +1,9 @@
 # perfmon: performance and debug plugin for Pumpkin
 
+> **Note:** Due to other commitments, I am no longer able to maintain this plugin. I will keep the github open and available for those who would like to fork this plugin. If anyone does fork this plugin, they are therefor granted permission to create their own market listing with updates. Thank you all for your support with this.
+
+
+
 <img src="market/logo.png" width="96" align="right" alt="perfmon logo">
 
 `Perfmon.wasm` is a [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) plugin. It times every server
